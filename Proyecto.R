@@ -69,7 +69,7 @@ LSTS::periodogram(Y, plot = T)
 
 
 # Probar con auto.arima
-mod <- forecast::auto.arima(Y, lambda = "auto", allowdrift = T, d = 0)
+mod <- forecast::auto.arima(Y, lambda = 0, allowdrift = T, d = 0)
 mod
 lmtest::coeftest(mod) # Coeficientes de la parte ARMA(2,2) no son significativos
 
@@ -87,34 +87,68 @@ if(sum(names(coef(mod)) == "drift") == 1){drift = TRUE}
 
 
 # Probar con Arima y quitando coeficientes no significativos
-mod <- forecast::Arima(Y, order = c(p,d,q), seasonal = c(P,D,Q), include.drift = drift, fixed = c(rep(0, 4),rep(NA,3)))
+mod <- forecast::Arima(Y, lambda = 0, order = c(1,0,0), seasonal = c(0,1,1), include.drift = drift)
 mod
 lmtest::coeftest(mod)
 plot(mod)
 
-LSTS::ts.diag(c(mod$res), lag = 24) # No se cumple blancura
+LSTS::ts.diag(c(mod$res), lag = 24) # Se cumple blancura hasta lag 24
 
-# Probar agregando coeficiente ma1
 
-mod <- forecast::Arima(Y, order = c(0,0,1), seasonal = c(2,1,0), include.drift = drift)
+# Probar agregando coeficiente ma3
+fixed <- c(NA, 0, 0, NA, NA, NA)
+mod <- forecast::Arima(Y, lambda = 0, order = c(1,0,3), seasonal = c(0,1,1), include.drift = drift, fixed = fixed)
 mod
 lmtest::coeftest(mod)
 plot(mod)
-LSTS::ts.diag(c(mod$res), lag = 24) # No se cumple blancura a partir del lag 3.
-
-# Probar agregando coeficiente ma3. Modelo: ARIMA(0,0,3)(2,1,0)[12]
-q <- 3
-fixed = c(NA,0,NA,NA,NA,NA)
-mod <- forecast::Arima(Y, order = c(0,0,q), seasonal = c(2,1,0), include.drift = drift, fixed = fixed)
-mod
-lmtest::coeftest(mod)
-plot(mod)
-LSTS::ts.diag(c(mod$res), lag = 24) # Pasa la blancura hasta lag 24 (19?)
+LSTS::ts.diag(c(mod$res), lag = 24)
 
 
-# Quizás toca agregar otros regresores
 
 
+# Comparar modelo con datos de 2026 hasta noviembre
+
+mp25_2026 <- read.csv2("mp25(2026).csv")
+names(mp25_2026) <- c("fecha", "hora", "validados", "preliminares", "no_validados", "X")
+mp25_2026$X <- NULL
+mp25_2026$dia <- ymd(sprintf("%06d", mp25_2026$fecha))
+
+mp25_2026$valor <- coalesce(mp25_2026$validados, mp25_2026$preliminares, mp25_2026$no_validados)
+mp25_2026$origen <- case_when(!is.na(mp25_2026$validados)    ~ "validado",
+                              !is.na(mp25_2026$preliminares) ~ "preliminar",
+                              !is.na(mp25_2026$no_validados) ~ "no validado",
+                              TRUE                      ~ "sin dato")
+table(mp25_2026$origen)
+
+mensual <- mp25_2026 %>%
+  group_by(mes = floor_date(dia, "month")) %>%
+  summarise(dias_mes  = days_in_month(first(dia)),
+            n_validos = sum(!is.na(valor)),
+            mp25_2026_mes  = if_else(n_validos / dias_mes >= umbral, mean(valor, na.rm = TRUE), NA_real_),
+            .groups = "drop")
+
+Y_2026 <- ts(mensual$mp25_2026_mes, start = c(2026, 1), frequency = 12)
+
+plot(Y, ylab = "mp2.5", xlab = "Año")
+lines(Y_2026)
+
+
+
+# Pronóstico a 17 meses
+pre <- forecast::forecast(mod, h=17)
+plot(pre, xlim=c(2025, 2028), xlab = "Año", ylab = "mp2.5")
+lines(Y_2026) # Ver diferencia con los datos de este año
+
+
+# Ajustar modelo anterior con información del 2026
+Y_total <- ts(c(Y, Y_2026), start = start(Y), frequency = 12)
+mod.adj <- forecast::Arima(Y_total,
+                           order = c(1,0,3), seasonal = c(0,1,1),
+                           include.drift = TRUE, lambda = 0,
+                           fixed = mod$coef) # mismos parámetros
+
+pre2 <- forecast::forecast(mod.adj, h=6) # pronóstico próximos 6 meses
+plot(pre2, xlim=c(2025, 2028), xlab = "Año", ylab = "mp2.5")
 
 
 
