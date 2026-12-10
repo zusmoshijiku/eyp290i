@@ -5,6 +5,7 @@ library(forecast)
 library(lmtest)
 library(LSTS)
 library(latex2exp)
+library(tseries)
 
 ###########
 ## Datos ##
@@ -64,6 +65,22 @@ c(n_train, n_test)
 
 plot(x, main = "MP2.5 mensual: entrenamiento y validación", ylab = TeX('$\\mu g/m^{3}$'), xlab = "Año")
 abline(v = 2021, lty = 2, col = "red")
+imp <- which(is.na(x_na))                                  # posiciones de los meses sin dato
+points(time(x)[imp], x[imp], col = "blue", pch = 19, cex = 0.9)
+legend("topright",
+       legend = c("Inicio de la validación", "Valor imputado"),
+       col = c("red", "blue"), lty = c(2, NA), pch = c(NA, 19), bty = "n")
+abline(v = time(x)[imp], col = adjustcolor("blue", 0.25), lwd = 3)
+
+# ACF y PACF
+par(mfrow = c(1, 2))
+acf(x_train, lag.max = 24, main = "ACF mp2.5 mensual")
+pacf(x_train, lag.max = 24, main = "PACF mp2.5 mensual")
+
+par(mfrow = c(1, 1))
+
+LSTS::periodogram(x_train, plot = T)
+
 
 ####################
 ## Transformación ##
@@ -167,6 +184,26 @@ lines(lowess(nivel_log, abs(res_log)), col = "red", lwd = 2)
 par(mfrow = c(1, 1))
 
 # el modelo se porta mejor con lambda = 0 (log)
+
+
+## tendencia / raíz unitaria
+
+
+z  <- log(x_train)
+zs <- diff(z, lag = 12)   # serie con diferencia estacional
+
+nsdiffs(z)                    # prueba por defecto (fuerza de la estacionalidad)
+nsdiffs(z, test = "ocsb")     # OCSB: H0 = hay raíz unitaria estacional
+nsdiffs(z, test = "ch")       # Canova-Hansen: H0 = estacionalidad estable (determinística)
+
+ndiffs(zs, test = "kpss", type = "level")
+ndiffs(zs, test = "adf",  type = "level")
+ndiffs(zs, test = "pp",   type = "level")
+
+adf.test(zs)                  # H0: raíz unitaria
+pp.test(zs)                   # H0: raíz unitaria
+kpss.test(zs, null = "Level") # H0: estacionaria en torno a una constante
+
 
 ######################
 ## Comparar modelos ##
@@ -321,7 +358,6 @@ camino %>%
 # el drift indica disminución de 0.19% mensual en polución
 # el sma está cerca de -1, esto podría ser evidencia de que 
 # usar armónicos es más natural (estacionalidad estable).
-# después revisamos con nsdiffs
 
 # el lag acf(res)$acf[20] es alto para ambos modelos (0.17 y 0.15), apenas más alto que la banda
 # no tiene interpretación clara, así que estimar el ma podría llevar a sobreajuste
