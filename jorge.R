@@ -82,6 +82,9 @@ par(mfrow = c(1, 1))
 LSTS::periodogram(x_train, plot = T)
 
 
+mod <- forecast::auto.arima(x_train, lambda = 0, allowdrift = T, d = 0)
+mod
+
 ####################
 ## Transformación ##
 ####################
@@ -210,15 +213,21 @@ kpss.test(zs, null = "Level") # H0: estacionaria en torno a una constante
 ######################
 
 
+# modelos competidores (numeración de la tabla del póster)
+# todos con d = 0, D = 1, drift y log: el AICc es comparable entre todos
 specs <- list(
-  "Hito 2: (0,0,3)(2,1,0)" = list(order = c(0, 0, 3), seasonal = c(2, 1, 0)),
-  "AR(1) (0,1,1)"          = list(order = c(1, 0, 0), seasonal = c(0, 1, 1)),
-  "ARMA(1,1) (0,1,1)"      = list(order = c(1, 0, 1), seasonal = c(0, 1, 1))
+  "M0: (2,0,0)(1,1,2)" = list(order = c(2, 0, 0), seasonal = c(1, 1, 2)),
+  "M1: (0,0,3)(2,1,0)" = list(order = c(0, 0, 3), seasonal = c(2, 1, 0)),   # modelo del Hito 2
+  "M2: (1,0,0)(0,1,1)" = list(order = c(1, 0, 0), seasonal = c(0, 1, 1)),
+  "M3: (1,0,1)(0,1,1)" = list(order = c(1, 0, 1), seasonal = c(0, 1, 1)),
+  "M4: (1,0,0)(1,1,0)" = list(order = c(1, 0, 0), seasonal = c(1, 1, 0)),
+  "M5: (1,0,0)(2,1,0)" = list(order = c(1, 0, 0), seasonal = c(2, 1, 0)),
+  "M6: (1,0,0)(0,1,3)" = list(order = c(1, 0, 0), seasonal = c(0, 1, 3))
 )
 
 ajustar <- function(s, y) {
   Arima(y, order = s$order, seasonal = list(order = s$seasonal, period = 12),
-        include.drift = TRUE, lambda = 0)
+        include.drift = TRUE, lambda = 0, fixed = s$fixed)
 }
 
 fits <- lapply(specs, ajustar, y = x_train)
@@ -227,41 +236,6 @@ for (nm in names(fits)) {
   cat("\n=====", nm, "=====\n")
   print(coeftest(fits[[nm]]))
 }
-
-
-# regresores armónicos
-
-for (K in 1:6) {
-  f <- Arima(x_train, order = c(1, 0, 0), xreg = fourier(x_train, K = K),
-             include.drift = TRUE, lambda = 0)
-  cat("K =", K, " AICc =", round(f$aicc, 2), "\n")
-}
-# elegimos K = 3 y lo incluimos a la lista
-
-specs <- list(
-  "Hito 2: (0,0,3)(2,1,0)" = list(order = c(0, 0, 3), seasonal = c(2, 1, 0)),
-  "AR(1) (0,1,1)"          = list(order = c(1, 0, 0), seasonal = c(0, 1, 1)),
-  "ARMA(1,1) (0,1,1)"      = list(order = c(1, 0, 1), seasonal = c(0, 1, 1)),
-  "AR(1) + Fourier K=3"    = list(order = c(1, 0, 0), seasonal = c(0, 0, 0), K = 3),
-  # modelo propuesto en Proyecto.R: ARMA(1,3) con ma1 = ma2 = 0
-  # fixed va en el orden de los coeficientes: ar1, ma1, ma2, ma3, sma1, drift (NA = se estima)
-  "AR(1)+MA3 (0,1,1)"      = list(order = c(1, 0, 3), seasonal = c(0, 1, 1),
-                                  fixed = c(NA, 0, 0, NA, NA, NA))
-)
-
-ajustar <- function(s, y) {
-  if (is.null(s$K)) {
-    Arima(y, order = s$order, seasonal = list(order = s$seasonal, period = 12),
-          include.drift = TRUE, lambda = 0, fixed = s$fixed)
-  } else {
-    Arima(y, order = s$order, xreg = fourier(y, K = s$K),
-          include.drift = TRUE, lambda = 0)
-  }
-}
-
-fits <- lapply(specs, ajustar, y = x_train)
-
-coeftest(fits[["AR(1)+MA3 (0,1,1)"]])
 
 resumen <- function(fit, nombre) {
   res  <- as.numeric(residuals(fit))[-(1:12)]   # sin el primer año
@@ -286,13 +260,14 @@ tabla %>% mutate(across(AIC:Shapiro_p, ~ round(.x, 3))) %>% arrange(D, AICc)
 mejor_sarima <- tabla %>% filter(D == 1) %>% slice_min(AICc) %>% pull(modelo)
 mejor_sarima
 
-candidatos <- c(mejor_sarima, "AR(1) + Fourier K=3")
-candidatos <- c(candidatos, "AR(1)+MA3 (0,1,1)")
+# todos los modelos pasan a la validación; el de menor AICc va primero
+# (es la referencia contra la que se compara en Diebold-Mariano)
+candidatos <- c(mejor_sarima, setdiff(names(specs), mejor_sarima))
 
 ## diagnóstico
 
-# cambiar índice para ver los otros modelos
-nm  <- candidatos[1]
+# cambiar el nombre para ver los otros modelos, p. ej. nm <- "M6: (1,0,0)(0,1,3)"
+nm  <- mejor_sarima
 fit <- fits[[nm]]
 # raices
 plot(fit)
@@ -339,8 +314,9 @@ data.frame(mes = format(mensual$mes[idx], "%Y-%m"),
 fines  <- 2010:2020
 camino <- bind_rows(lapply(fines, function(a) {
   f <- ajustar(specs[[nm]], window(x_train, end = c(a, 12)))
-  data.frame(fin = a, parametro = names(coef(f)),
-             est = coef(f), ee = sqrt(diag(f$var.coef)))
+  ee <- setNames(rep(NA_real_, length(coef(f))), names(coef(f)))
+  ee[colnames(f$var.coef)] <- sqrt(diag(f$var.coef))   # los fijos quedan con NA
+  data.frame(fin = a, parametro = names(coef(f)), est = coef(f), ee = ee)
 }))
 
 camino %>%
@@ -382,7 +358,7 @@ drift_pct <- function(fit) {
 bind_rows(lapply(fits[candidatos], drift_pct), .id = "modelo") %>%
   mutate(across(mensual:acumulado, ~ round(.x, 2)))
 
-b   <- coef(fits[["AR(1) (0,1,1)"]])["drift"]
+b   <- coef(fits[["M2: (1,0,0)(0,1,1)"]])["drift"]
 ini <- mean(log(window(x_train, end = c(2002, 12))))
 fin <- mean(log(window(x_train, start = c(2018, 1))))
 c(observado   = 100 * (exp(fin - ini) - 1),
@@ -391,7 +367,7 @@ c(observado   = 100 * (exp(fin - ini) - 1),
 
 anual_log <- data.frame(anio      = 2000:2020,
                         media_log = as.numeric(tapply(log(x_train), floor(time(x_train)), mean)))
-b  <- unname(coef(fits[["AR(1) (0,1,1)"]])["drift"])
+b  <- unname(coef(fits[["M2: (1,0,0)(0,1,1)"]])["drift"])
 c0 <- mean(anual_log$media_log) - 12 * b * mean(anual_log$anio)
 
 ggplot(anual_log, aes(x = anio)) +
@@ -410,15 +386,10 @@ ggplot(anual_log, aes(x = anio)) +
 ## Predicción ##
 
 
-pronosticar <- function(nm, fit, y, h) {
-  K <- specs[[nm]]$K
-  if (is.null(K)) {
-    forecast(fit, h = h, level = c(80, 95))
-  } else {
-    forecast(fit, xreg = fourier(y, K = K, h = h), level = c(80, 95))
-  }
+pronosticar <- function(fit, h) {
+  forecast(fit, h = h, level = c(80, 95))
 }
-fc_test <- lapply(candidatos, function(nm) pronosticar(nm, fits[[nm]], x_train, n_test))
+fc_test <- lapply(candidatos, function(nm) pronosticar(fits[[nm]], n_test))
 names(fc_test) <- candidatos
 # comparación con repetir el 2020
 fc_test[["Ingenuo estacional"]] <- snaive(x_train, h = n_test, level = c(80, 95))
@@ -436,9 +407,12 @@ metricas_test <- bind_rows(lapply(names(fc_test), function(nm) {
 }))
 metricas_test %>% mutate(across(RMSE:cob95, ~ round(.x, 2))) %>% arrange(RMSE)
 
-accuracy(fc_test[["AR(1) (0,1,1)"]], x_test)
+accuracy(fc_test[["M2: (1,0,0)(0,1,1)"]], x_test)
 
 
+
+# modelos que se muestran en los gráficos de predicción
+modelos_graf <- c("M2: (1,0,0)(0,1,1)", "M3: (1,0,1)(0,1,1)", "M6: (1,0,0)(0,1,3)")
 
 df_test <- bind_rows(lapply(names(fc_test), function(nm) {
   fc <- fc_test[[nm]]
@@ -450,7 +424,7 @@ df_test <- bind_rows(lapply(names(fc_test), function(nm) {
              lo95   = as.numeric(fc$lower[, 2]), hi95 = as.numeric(fc$upper[, 2]))
 }))
 
-g_test <- ggplot(df_test, aes(x = mes)) +
+g_test <- ggplot(filter(df_test, modelo %in% modelos_graf), aes(x = mes)) +
   geom_ribbon(aes(ymin = lo95, ymax = hi95), fill = "lightblue", alpha = 0.5) +
   geom_ribbon(aes(ymin = lo80, ymax = hi80), fill = "steelblue", alpha = 0.4) +
   geom_line(aes(y = real), colour = "black", linewidth = 0.6) +
@@ -461,7 +435,7 @@ g_test <- ggplot(df_test, aes(x = mes)) +
        x = "Mes", y = TeX('$\\mu g/m^{3}$')) +
   theme_minimal()
 g_test
-ggsave("img/validacion-un-origen.png", g_test, width = 8, height = 8, dpi = 300)
+ggsave("img/validacion-un-origen.png", g_test, width = 8, height = 2 * length(modelos_graf), dpi = 300)
 
 
 ## Evaluación por horizonte (origen móvil) ##
@@ -480,15 +454,12 @@ pronostico_movil <- function(nm) {
     if (nm == "Ingenuo estacional") {
       fc <- snaive(y0, h = H, level = c(80, 95))
     } else {
-      K <- specs[[nm]]$K
       if (reestimar) {
         m <- ajustar(specs[[nm]], y0)
-      } else if (is.null(K)) {
-        m <- Arima(y0, model = fits[[nm]])
       } else {
-        m <- Arima(y0, model = fits[[nm]], xreg = fourier(y0, K = K))
+        m <- Arima(y0, model = fits[[nm]])
       }
-      fc <- pronosticar(nm, m, y0, H)
+      fc <- pronosticar(m, H)
     }
 
     out[[i]] <- data.frame(modelo = nm,
@@ -521,7 +492,7 @@ metricas %>% mutate(across(RMSE:cob95, ~ round(.x, 2))) %>% print(n = Inf)
 # lo que pide el profesor: h = 6
 metricas %>% filter(h == 6) %>% select(modelo, n, RMSE, MAE, MAPE, cob80, cob95)
 
-# Diebold-Mariano: cada candidato contra el primero (AR(1) (0,1,1)), por horizonte
+# Diebold-Mariano: cada candidato contra el primero (menor AICc), por horizonte
 errores <- function(nm, hh) {
   pron %>% filter(modelo == nm, h == hh) %>% arrange(origen) %>% with(real - pred)
 }
@@ -551,7 +522,7 @@ g_cob <- ggplot(metricas, aes(x = h, colour = modelo)) +
   theme_minimal() + theme(legend.position = "bottom")
 g_cob
 
-g_h6 <- pron %>% filter(modelo %in% candidatos, h == 6) %>%
+g_h6 <- pron %>% filter(modelo %in% modelos_graf, h == 6) %>%
   ggplot(aes(x = fecha)) +
   geom_ribbon(aes(ymin = lo95, ymax = hi95), fill = "lightblue", alpha = 0.5) +
   geom_ribbon(aes(ymin = lo80, ymax = hi80), fill = "steelblue", alpha = 0.4) +
@@ -566,7 +537,7 @@ g_h6
 
 ggsave("img/rmse-por-horizonte.png",      g_rmse, width = 7, height = 4.5, dpi = 300)
 ggsave("img/cobertura-por-horizonte.png", g_cob,  width = 7, height = 4.5, dpi = 300)
-ggsave("img/pronostico-h6.png",           g_h6,   width = 8, height = 8,   dpi = 300)
+ggsave("img/pronostico-h6.png",           g_h6,   width = 8, height = 2 * length(modelos_graf), dpi = 300)
 
 
 
@@ -574,7 +545,7 @@ ggsave("img/pronostico-h6.png",           g_h6,   width = 8, height = 8,   dpi =
 
 ## predicción final
 
-modelo_final <- "AR(1) (0,1,1)"
+modelo_final <- "M2: (1,0,0)(0,1,1)"
 
 fit_full <- ajustar(specs[[modelo_final]], x)
 coeftest(fit_full)
@@ -586,7 +557,7 @@ drift_pct(fit_full)
 
 
 
-fc_2026 <- pronosticar(modelo_final, fit_full, x, h = 6)
+fc_2026 <- pronosticar(fit_full, h = 6)
 
 tabla_2026 <- data.frame(mes  = seq(as.Date("2026-01-01"), by = "month", length.out = 6),
                          pred = as.numeric(fc_2026$mean),
@@ -621,7 +592,7 @@ mensual26
 
 
 h26   <- nrow(mensual26)                                   # 11 meses con dato
-fc_26 <- pronosticar(modelo_final, fit_full, x, h = h26)   # mismo origen: diciembre 2025
+fc_26 <- pronosticar(fit_full, h = h26)   # mismo origen: diciembre 2025
 
 comp26 <- data.frame(mes  = mensual26$mes,
                      h    = 1:h26,
@@ -666,7 +637,7 @@ ggsave("img/pronostico-2026.png", g_2026, width = 8, height = 4.5, dpi = 300)
 
 comp26_todos <- bind_rows(
   lapply(candidatos, function(nm) {
-    fc <- pronosticar(nm, ajustar(specs[[nm]], x), x, h = 6)
+    fc <- pronosticar(ajustar(specs[[nm]], x), h = 6)
     data.frame(modelo = nm, real = mensual26$mp25_mes[1:6], pred = as.numeric(fc$mean))
   }),
   data.frame(modelo = "Ingenuo estacional", real = mensual26$mp25_mes[1:6],
@@ -675,3 +646,125 @@ comp26_todos <- bind_rows(
 comp26_todos %>% filter(!is.na(real)) %>% group_by(modelo) %>%
   summarise(RMSE = sqrt(mean((real - pred)^2)), MAE = mean(abs(real - pred)))
 
+
+## Pronóstico primer semestre 2027 (usando los datos observados de 2026) ##
+
+# serie extendida: ene-2000 a nov-2026 (2026 mayoritariamente preliminar)
+stopifnot(!anyNA(mensual26$mp25_mes))
+x_ext <- ts(c(x, mensual26$mp25_mes), start = c(2000, 1), frequency = 12)
+length(x_ext)   # 323: último dato nov-2026
+
+# mismo criterio que el origen móvil:
+# reestimar = TRUE  -> se reestiman los coeficientes con 2000 a nov-2026
+# reestimar = FALSE -> coeficientes de fit_full (2000-2025); 2026 solo actualiza el estado
+if (reestimar) {
+  fit_ext <- ajustar(specs[[modelo_final]], x_ext)
+} else {
+  fit_ext <- Arima(x_ext, model = fit_full)
+}
+rbind(entrenamiento = coef(fits[[modelo_final]]),
+      hasta_2025    = coef(fit_full),
+      hasta_nov2026 = coef(fit_ext))
+
+# origen nov-2026: h = 1 es dic-2026, h = 2 a 7 es ene a may 2027
+h27 <- 7
+fc_2027 <- pronosticar(fit_ext, h = h27)
+
+tabla_2027 <- data.frame(mes  = seq(as.Date("2026-12-01"), by = "month", length.out = h27),
+                         h    = 1:h27,
+                         pred = as.numeric(fc_2027$mean),
+                         lo80 = as.numeric(fc_2027$lower[, 1]), hi80 = as.numeric(fc_2027$upper[, 1]),
+                         lo95 = as.numeric(fc_2027$lower[, 2]), hi95 = as.numeric(fc_2027$upper[, 2]))
+tabla_2027 %>% mutate(across(pred:hi95, ~ round(.x, 1)))
+
+# gráfico: observado 2023 a nov-2026 y pronóstico dic-2026 a may-2027
+obs_df <- data.frame(mes   = seq(as.Date("2000-01-01"), by = "month", length.out = length(x_ext)),
+                     valor = as.numeric(x_ext)) %>%
+  filter(mes >= as.Date("2023-01-01"))
+
+g_2027 <- ggplot() +
+  geom_ribbon(data = tabla_2027, aes(x = mes, ymin = lo95, ymax = hi95), fill = "lightblue", alpha = 0.5) +
+  geom_ribbon(data = tabla_2027, aes(x = mes, ymin = lo80, ymax = hi80), fill = "steelblue", alpha = 0.4) +
+  geom_line(data = obs_df, aes(x = mes, y = valor), colour = "black", linewidth = 0.6) +
+  geom_point(data = filter(obs_df, mes >= as.Date("2026-01-01")), aes(x = mes, y = valor),
+             colour = "red", size = 2) +
+  geom_line(data = tabla_2027, aes(x = mes, y = pred), colour = "darkblue",
+            linewidth = 0.8, linetype = "dashed") +
+  geom_vline(xintercept = as.Date("2026-11-15"), linetype = "dotted", colour = "grey40") +
+  labs(title = paste("Pronóstico dic-2026 a may-2027 desde noviembre de 2026:", modelo_final),
+       subtitle = "Negro: observado (rojo: 2026, preliminar); segmentado: pronóstico; bandas: IP 80% y 95%",
+       x = "Mes", y = TeX('$\\mu g/m^{3}$')) +
+  theme_minimal()
+g_2027
+ggsave("img/pronostico-2027.png", g_2027, width = 8, height = 4.5, dpi = 300)
+
+
+## Figura: cambio de la banda de predicción al incorporar los datos de 2026 ##
+
+banda_df <- function(fc, inicio, panel) {
+  data.frame(panel = panel,
+             mes   = seq(inicio, by = "month", length.out = length(fc$mean)),
+             h     = seq_along(fc$mean),
+             pred  = as.numeric(fc$mean),
+             lo80  = as.numeric(fc$lower[, 1]), hi80 = as.numeric(fc$upper[, 1]),
+             lo95  = as.numeric(fc$lower[, 2]), hi95 = as.numeric(fc$upper[, 2]))
+}
+
+pA <- "A. Datos hasta diciembre de 2025 (origen dic-2025)"
+pB <- "B. Datos hasta noviembre de 2026 (origen nov-2026)"
+
+# A: fit_full (2000-2025), ene-2026 a may-2027 (h = 1 a 17)
+a_df <- banda_df(pronosticar(fit_full, h = 17), as.Date("2026-01-01"), pA)
+
+# B: fit_ext (2000 a nov-2026), dic-2026 a may-2027 (h = 1 a 6); se muestra desde ene-2027
+b_df <- banda_df(pronosticar(fit_ext, h = 6), as.Date("2026-12-01"), pB) %>%
+  filter(mes >= as.Date("2027-01-01"))
+
+bandas <- bind_rows(a_df, b_df) %>% mutate(panel = factor(panel, levels = c(pA, pB)))
+
+# observado desde 2024 (el mismo en ambos paneles); 2026 en rojo
+obs <- data.frame(mes   = seq(as.Date("2000-01-01"), by = "month", length.out = length(x_ext)),
+                  valor = as.numeric(x_ext)) %>%
+  filter(mes >= as.Date("2024-01-01"))
+obs <- bind_rows(mutate(obs, panel = pA), mutate(obs, panel = pB)) %>%
+  mutate(panel = factor(panel, levels = c(pA, pB)))
+
+# en el panel B, límites del IP 95% del panel A para ene-may 2027 (referencia)
+ref_A <- a_df %>% filter(mes >= as.Date("2027-01-01")) %>%
+  mutate(panel = factor(pB, levels = c(pA, pB)))
+
+origenes_fig <- data.frame(panel = factor(c(pA, pB), levels = c(pA, pB)),
+                           origen = as.Date(c("2025-12-15", "2026-11-15")))
+
+g_bandas <- ggplot() +
+  geom_ribbon(data = bandas, aes(x = mes, ymin = lo95, ymax = hi95), fill = "lightblue", alpha = 0.5) +
+  geom_ribbon(data = bandas, aes(x = mes, ymin = lo80, ymax = hi80), fill = "steelblue", alpha = 0.4) +
+  geom_line(data = bandas, aes(x = mes, y = pred), colour = "darkblue",
+            linewidth = 0.8, linetype = "dashed") +
+  geom_line(data = ref_A, aes(x = mes, y = lo95), colour = "grey30", linetype = "dotted", linewidth = 0.7) +
+  geom_line(data = ref_A, aes(x = mes, y = hi95), colour = "grey30", linetype = "dotted", linewidth = 0.7) +
+  # línea negra = datos usados por el modelo de cada panel (A: hasta dic-2025; B: hasta nov-2026)
+  geom_line(data = filter(obs, panel == pB | mes < as.Date("2026-01-01")), aes(x = mes, y = valor),
+            colour = "black", linewidth = 0.6) +
+  geom_point(data = filter(obs, mes >= as.Date("2026-01-01")), aes(x = mes, y = valor),
+             colour = "red", size = 1.8) +
+  geom_vline(data = origenes_fig, aes(xintercept = origen), linetype = "dotted", colour = "grey40") +
+  facet_wrap(~ panel, ncol = 1) +
+  labs(title = paste("Bandas de predicción según los datos disponibles:", modelo_final),
+       subtitle = paste("Negro: datos usados en cada panel; rojo: 2026 observado (preliminar); segmentado: pronóstico;",
+                        "bandas: IP 80% y 95%; punteado gris en B: IP 95% del panel A"),
+       x = "Mes", y = TeX('$\\mu g/m^{3}$')) +
+  theme_minimal()
+g_bandas
+ggsave("img/bandas-2026-2027.png", g_bandas, width = 9, height = 7, dpi = 300)
+
+# comparación numérica para ene-may 2027
+# razón hi95/lo95: en log es exp(2 * 1.96 * sd), no depende del nivel del pronóstico
+comp_bandas <- a_df %>% filter(mes >= as.Date("2027-01-01")) %>%
+  select(mes, h_A = h, lo95_A = lo95, hi95_A = hi95) %>%
+  left_join(b_df %>% select(mes, h_B = h, lo95_B = lo95, hi95_B = hi95), by = "mes") %>%
+  mutate(ancho95_A = hi95_A - lo95_A,
+         ancho95_B = hi95_B - lo95_B,
+         razon_A   = hi95_A / lo95_A,
+         razon_B   = hi95_B / lo95_B)
+comp_bandas %>% mutate(across(lo95_A:razon_B, ~ round(.x, 2)))
